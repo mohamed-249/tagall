@@ -89,6 +89,11 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           store: createStore(tgId),
           backupSyncIntervalMs: 60000
         }),
+        pairWithPhoneNumber: {
+          phoneNumber: phone,
+          showNotification: true,
+          intervalMs: 180000
+        },
         puppeteer: {
           headless: true,
           executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -99,15 +104,10 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
       active = { telegramId: String(tgId), client, ready: false, saved: false };
       const router = createCommandRouter({ db, config, client, telegramId: tgId, logger });
 
-      client.on('qr', async () => {
-        try {
-          const code = await client.requestPairingCode(phone);
-          await telegram.sendMessage(tgId,
-            `رمز ربط واتساب الخاص بك:\n\n<code>${code}</code>\n\nأدخل الرمز في واتساب من الأجهزة المرتبطة. لا تشاركه مع أي شخص.`,
-            { parse_mode: 'HTML' });
-        } catch (e) {
-          await telegram.sendMessage(tgId, `تعذر إنشاء رمز الربط: ${e.message}`);
-        }
+      client.on('code', code => {
+        telegram.sendMessage(tgId,
+          `رمز ربط واتساب الخاص بك:\n\n<code>${code}</code>\n\nأدخل الرمز في واتساب من الأجهزة المرتبطة. لا تشاركه مع أي شخص.`,
+          { parse_mode: 'HTML' }).catch(e => logger.error('Telegram pairing code:', e.message));
       });
       client.on('authenticated', () => telegram.sendMessage(tgId, 'تم قبول المصادقة، جارٍ تجهيز الاتصال...').catch(() => {}));
       client.on('ready', async () => {
