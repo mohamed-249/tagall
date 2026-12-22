@@ -1,0 +1,23 @@
+{
+  "name": "tagallbot-multi",
+  "version": "2.0.0",
+  "description": "Telegram-controlled WhatsApp group assistant with one active WhatsApp session at a time",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check telegram.js && node --check whatsapp.js && node --check database.js && node --check router.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "express": "^4.21.2",
+    "fs-extra": "^11.3.0",
+    "node-telegram-bot-api": "^0.66.0",
+    "pg": "^8.13.1",
+    "qrcode-terminal": "^0.12.0",
+    "unzipper": "^0.12.3",
+    "whatsapp-web.js": "^1.34.1"
+  }
+}

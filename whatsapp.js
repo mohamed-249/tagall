@@ -1,0 +1,175 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Client, RemoteAuth } = require('whatsapp-web.js');
+const { createCommandRouter } = require('./router');
+
+function makeCipher(keyHex) {
+  if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
+    throw new Error('SESSION_ENCRYPTION_KEY must be exactly 64 hexadecimal characters (32 bytes).');
+  }
+  const key = Buffer.from(keyHex, 'hex');
+  return {
+    encrypt(buffer) {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const data = Buffer.concat([cipher.update(buffer), cipher.final()]);
+      return { data, iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex') };
+    },
+    decrypt(row) {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(row.session_iv, 'hex'));
+      decipher.setAuthTag(Buffer.from(row.session_tag, 'hex'));
+      return Buffer.concat([decipher.update(row.session_zip), decipher.final()]);
+    }
+  };
+}
+
+function createWhatsAppManager({ db, config, telegram, logger = console }) {
+  const cipher = makeCipher(config.encryptionKey);
+  let active = null;
+  let starting = false;
+
+  function createStore(telegramId) {
+    const sessionName = `RemoteAuth-tg_${String(telegramId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const zipPath = path.resolve('.wwebjs_auth', `${sessionName}.zip`);
+    return {
+      async sessionExists({ session }) {
+        if (session !== sessionName) return false;
+        return db.hasSession(telegramId);
+      },
+      async save({ session }) {
+        if (session !== sessionName) throw new Error('Session key mismatch.');
+        const zip = await fs.promises.readFile(zipPath);
+        await db.saveSession(telegramId, cipher.encrypt(zip));
+      },
+      async extract({ session, path: targetPath }) {
+        if (session !== sessionName) throw new Error('Session key mismatch.');
+        const row = await db.getSession(telegramId);
+        if (!row?.session_zip) throw new Error('No saved WhatsApp session found.');
+        await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+        await fs.promises.writeFile(targetPath, cipher.decrypt(row));
+      },
+      async delete({ session }) {
+        if (session !== sessionName) return;
+        await db.saveSession(telegramId, { data: null, iv: null, tag: null });
+      }
+    };
+  }
+
+  async function stopActive(tgId) {
+    if (!active) return;
+    if (String(active.telegramId) !== String(tgId)) {
+      throw new Error('هناك مستخدم آخر يستخدم جلسة واتساب حالياً. انتظر حتى ينهي جلسته.');
+    }
+    const current = active;
+    active = null;
+    try {
+      if (current.client.authStrategy?.storeRemoteSession) {
+        await current.client.authStrategy.storeRemoteSession().catch(() => {});
+      }
+      await current.client.destroy();
+    } catch (e) { logger.warn('WhatsApp shutdown:', e.message); }
+  }
+
+  async function connect(tgId, phone) {
+    if (starting) throw new Error('هناك عملية ربط جارية. انتظر قليلاً.');
+    if (active) {
+      if (String(active.telegramId) === String(tgId)) return { already: true };
+      throw new Error('حساب واتساب آخر نشط الآن. اطلب من صاحبه تنفيذ /disconnect أولاً.');
+    }
+    starting = true;
+    try {
+      await db.savePhone(tgId, phone);
+      const clientId = `tg_${String(tgId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const client = new Client({
+        authStrategy: new RemoteAuth({
+          clientId,
+          dataPath: path.resolve('.wwebjs_auth'),
+          store: createStore(tgId),
+          backupSyncIntervalMs: 60000
+        }),
+        puppeteer: {
+          headless: true,
+          executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+          args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+        },
+        takeoverOnConflict: false
+      });
+      active = { telegramId: String(tgId), client, ready: false, saved: false };
+      const router = createCommandRouter({ db, config, client, telegramId: tgId, logger });
+
+      client.on('qr', async () => {
+        try {
+          const code = await client.requestPairingCode(phone);
+          await telegram.sendMessage(tgId,
+            `رمز ربط واتساب الخاص بك:\n\n<code>${code}</code>\n\nأدخل الرمز في واتساب من الأجهزة المرتبطة. لا تشاركه مع أي شخص.`,
+            { parse_mode: 'HTML' });
+        } catch (e) {
+          await telegram.sendMessage(tgId, `تعذر إنشاء رمز الربط: ${e.message}`);
+        }
+      });
+      client.on('authenticated', () => telegram.sendMessage(tgId, 'تم قبول المصادقة، جارٍ تجهيز الاتصال...').catch(() => {}));
+      client.on('ready', async () => {
+        if (active?.client !== client) return;
+        active.ready = true;
+        await db.addAdmin(tgId, client.info.wid._serialized);
+        await telegram.sendMessage(tgId, `تم ربط واتساب بنجاح: ${client.info.wid._serialized}\nالحساب الآن هو الحساب النشط الوحيد.`);
+      });
+      client.on('remote_session_saved', () => {
+        if (active?.client === client) active.saved = true;
+        telegram.sendMessage(tgId, 'تم حفظ جلسة واتساب في قاعدة البيانات.').catch(() => {});
+      });
+      client.on('auth_failure', msg => {
+        telegram.sendMessage(tgId, `فشل توثيق واتساب: ${msg}`).catch(() => {});
+        if (active?.client === client) active = null;
+        client.destroy().catch(() => {});
+      });
+      client.on('disconnected', reason => {
+        telegram.sendMessage(tgId, `انقطع اتصال واتساب: ${reason}`).catch(() => {});
+        if (active?.client === client) active = null;
+      });
+      client.on('message', msg => router.handle(msg).catch(e => logger.error('WhatsApp command:', e.message)));
+      client.on('message_create', msg => {
+        const self = client.info?.wid?._serialized;
+        if (msg.fromMe && msg.to === self && msg.from === self) {
+          router.handle(msg).catch(e => logger.error('WhatsApp owner command:', e.message));
+        }
+      });
+      await client.initialize();
+      return { started: true };
+    } catch (e) {
+      active = null;
+      throw e;
+    } finally {
+      starting = false;
+    }
+  }
+
+  async function disconnect(tgId) {
+    if (!active) return false;
+    await stopActive(tgId);
+    return true;
+  }
+
+  async function shutdown() {
+    if (!active) return;
+    const current = active;
+    active = null;
+    try {
+      if (current.client.authStrategy?.storeRemoteSession) {
+        await current.client.authStrategy.storeRemoteSession().catch(() => {});
+      }
+      await current.client.destroy();
+    } catch (e) { logger.warn('WhatsApp shutdown:', e.message); }
+  }
+
+  function status(tgId) {
+    if (!active) return { active: false };
+    if (String(active.telegramId) !== String(tgId)) return { active: false, busy: true };
+    return { active: true, ready: active.ready, saved: active.saved };
+  }
+
+  return { connect, disconnect, status, shutdown };
+}
+module.exports = { createWhatsAppManager };
