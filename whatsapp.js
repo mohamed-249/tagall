@@ -138,7 +138,15 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
         }
         telegram.sendMessage(tgId,
           `رمز ربط واتساب الخاص بك:\n\n<code>${code}</code>\n\nأدخل الرمز في واتساب من الأجهزة المرتبطة. لا تشاركه مع أي شخص.`,
-          { parse_mode: 'HTML' }).catch(e => logger.error('Telegram pairing code:', e.message));
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{
+                text: '📋 نسخ رمز الربط',
+                copy_text: { text: code }
+              }]]
+            }
+          }).catch(e => logger.error('Telegram pairing code:', e.message));
       });
       client.on('authenticated', () => {
         if (active?.client === client) {
