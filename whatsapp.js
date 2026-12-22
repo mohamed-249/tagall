@@ -63,6 +63,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
       throw new Error('هناك مستخدم آخر يستخدم جلسة واتساب حالياً. انتظر حتى ينهي جلسته.');
     }
     const current = active;
+    clearTimeout(current.startupTimer);
     active = null;
     try {
       if (current.client.authStrategy?.storeRemoteSession) {
@@ -101,17 +102,29 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
         },
         takeoverOnConflict: false
       });
-      active = { telegramId: String(tgId), client, ready: false, saved: false };
+      active = { telegramId: String(tgId), client, ready: false, saved: false, startupTimer: null };
       const router = createCommandRouter({ db, config, client, telegramId: tgId, logger });
 
       client.on('code', code => {
+        if (active?.client === client) {
+          clearTimeout(active.startupTimer);
+          active.startupTimer = null;
+        }
         telegram.sendMessage(tgId,
           `رمز ربط واتساب الخاص بك:\n\n<code>${code}</code>\n\nأدخل الرمز في واتساب من الأجهزة المرتبطة. لا تشاركه مع أي شخص.`,
           { parse_mode: 'HTML' }).catch(e => logger.error('Telegram pairing code:', e.message));
       });
-      client.on('authenticated', () => telegram.sendMessage(tgId, 'تم قبول المصادقة، جارٍ تجهيز الاتصال...').catch(() => {}));
+      client.on('authenticated', () => {
+        if (active?.client === client) {
+          clearTimeout(active.startupTimer);
+          active.startupTimer = null;
+        }
+        telegram.sendMessage(tgId, 'تم قبول المصادقة، جارٍ تجهيز الاتصال...').catch(() => {});
+      });
       client.on('ready', async () => {
         if (active?.client !== client) return;
+        clearTimeout(active.startupTimer);
+        active.startupTimer = null;
         active.ready = true;
         await db.addAdmin(tgId, client.info.wid._serialized);
         await telegram.sendMessage(tgId, `تم ربط واتساب بنجاح: ${client.info.wid._serialized}\nالحساب الآن هو الحساب النشط الوحيد.`);
@@ -121,13 +134,17 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
         telegram.sendMessage(tgId, 'تم حفظ جلسة واتساب في قاعدة البيانات.').catch(() => {});
       });
       client.on('auth_failure', msg => {
+        if (active?.client !== client) return;
+        clearTimeout(active.startupTimer);
         telegram.sendMessage(tgId, `فشل توثيق واتساب: ${msg}`).catch(() => {});
-        if (active?.client === client) active = null;
+        active = null;
         client.destroy().catch(() => {});
       });
       client.on('disconnected', reason => {
+        if (active?.client !== client) return;
+        clearTimeout(active.startupTimer);
         telegram.sendMessage(tgId, `انقطع اتصال واتساب: ${reason}`).catch(() => {});
-        if (active?.client === client) active = null;
+        active = null;
       });
       client.on('message', msg => router.handle(msg).catch(e => logger.error('WhatsApp command:', e.message)));
       client.on('message_create', msg => {
@@ -136,8 +153,17 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           router.handle(msg).catch(e => logger.error('WhatsApp owner command:', e.message));
         }
       });
+      active.startupTimer = setTimeout(async () => {
+        if (active?.client !== client) return;
+        active = null;
+        const message = 'لم يصل رمز ربط WhatsApp خلال 90 ثانية. يبدو أن WhatsApp Web لم يكتمل تحميله؛ راجع سجلات الاستضافة ثم أعد المحاولة.';
+        logger.error('WhatsApp pairing timed out for Telegram user', tgId);
+        await client.destroy().catch(e => logger.warn('WhatsApp timeout shutdown:', e.message));
+        await telegram.sendMessage(tgId, message).catch(e => logger.warn('Telegram timeout notice:', e.message));
+      }, 90000);
       client.initialize().catch(async e => {
         if (active?.client !== client) return;
+        clearTimeout(active.startupTimer);
         active = null;
         logger.error('WhatsApp initialization:', e.message);
         await client.destroy().catch(() => {});
@@ -163,6 +189,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
   async function shutdown() {
     if (!active) return;
     const current = active;
+    clearTimeout(current.startupTimer);
     active = null;
     try {
       if (current.client.authStrategy?.storeRemoteSession) {
