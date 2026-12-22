@@ -2,8 +2,31 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+const puppeteer = require('puppeteer');
 const { Client, RemoteAuth } = require('whatsapp-web.js');
 const { createCommandRouter } = require('./router');
+
+function makeBrowserUserAgent(versionOutput) {
+  const match = String(versionOutput).match(/(?:Chrome|Chromium)\s+([\d.]+)/i);
+  if (!match) throw new Error(`Unable to detect Chromium version from: ${versionOutput}`);
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${match[1]} Safari/537.36`;
+}
+
+function getBrowserUserAgent() {
+  const executablePath = process.env.PUPPETEER_EXECUTABLE_PATH || puppeteer.executablePath();
+  let versionOutput;
+  try {
+    versionOutput = execFileSync(executablePath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (e) {
+    throw new Error(`Unable to read Chromium version from ${executablePath}: ${e.message}`);
+  }
+  return makeBrowserUserAgent(versionOutput);
+}
 
 function makeCipher(keyHex) {
   if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
@@ -83,6 +106,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
     try {
       await db.savePhone(tgId, phone);
       const clientId = `tg_${String(tgId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const userAgent = getBrowserUserAgent();
       const client = new Client({
         authStrategy: new RemoteAuth({
           clientId,
@@ -96,6 +120,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           intervalMs: 180000
         },
         authTimeoutMs: 120000,
+        userAgent,
         puppeteer: {
           headless: true,
           executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -208,4 +233,4 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
 
   return { connect, disconnect, status, shutdown };
 }
-module.exports = { createWhatsAppManager };
+module.exports = { createWhatsAppManager, makeBrowserUserAgent };
