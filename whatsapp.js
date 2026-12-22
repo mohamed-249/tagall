@@ -136,7 +136,15 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           router.handle(msg).catch(e => logger.error('WhatsApp owner command:', e.message));
         }
       });
-      await client.initialize();
+      client.initialize().catch(async e => {
+        if (active?.client !== client) return;
+        active = null;
+        logger.error('WhatsApp initialization:', e.message);
+        await client.destroy().catch(() => {});
+        await telegram.sendMessage(tgId, `تعذر تهيئة واتساب: ${e.message}`).catch(sendError => {
+          logger.warn('Telegram initialization notice:', sendError.message);
+        });
+      });
       return { started: true };
     } catch (e) {
       active = null;
