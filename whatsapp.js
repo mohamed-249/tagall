@@ -95,6 +95,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           showNotification: true,
           intervalMs: 180000
         },
+        authTimeoutMs: 120000,
         puppeteer: {
           headless: true,
           executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -156,11 +157,11 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
       active.startupTimer = setTimeout(async () => {
         if (active?.client !== client) return;
         active = null;
-        const message = 'لم يصل رمز ربط WhatsApp خلال 90 ثانية. يبدو أن WhatsApp Web لم يكتمل تحميله؛ راجع سجلات الاستضافة ثم أعد المحاولة.';
+        const message = 'لم يكتمل تحميل WhatsApp Web أو لم يصل رمز الربط خلال 180 ثانية. راجع سجلات الاستضافة ثم أعد المحاولة.';
         logger.error('WhatsApp pairing timed out for Telegram user', tgId);
         await client.destroy().catch(e => logger.warn('WhatsApp timeout shutdown:', e.message));
         await telegram.sendMessage(tgId, message).catch(e => logger.warn('Telegram timeout notice:', e.message));
-      }, 90000);
+      }, 180000);
       client.initialize().catch(async e => {
         if (active?.client !== client) return;
         clearTimeout(active.startupTimer);
