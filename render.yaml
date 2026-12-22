@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: tagallbot
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: tagallbot-session
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_DIR
+        value: /var/data/whatsapp-session
+      - key: PUPPETEER_EXECUTABLE_PATH
+        value: /usr/bin/chromium
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tagallbot-db
+          property: connectionString
+      - key: PGSSL
+        value: "false"
+      - key: OWNER_WA_ID
+        sync: false
+      - key: PAIRING_PHONE_NUMBER
+        sync: false
+      - key: TAGALL_COOLDOWN_SECONDS
+        value: "900"
+      - key: MAX_MENTIONS_PER_MESSAGE
+        value: "40"
+databases:
+  - name: tagallbot-db
+    plan: basic-256mb
+    databaseName: tagallbot
+    user: tagallbot
