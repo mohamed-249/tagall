@@ -28,6 +28,15 @@ function getBrowserUserAgent() {
   return makeBrowserUserAgent(versionOutput);
 }
 
+function safePageAddress(page) {
+  try {
+    const url = new URL(page.url());
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return 'unavailable';
+  }
+}
+
 function makeCipher(keyHex) {
   if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
     throw new Error('SESSION_ENCRYPTION_KEY must be exactly 64 hexadecimal characters (32 bytes).');
@@ -187,6 +196,24 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           router.handle(msg).catch(e => logger.error('WhatsApp owner command:', e.message));
         }
       });
+      let diagnosticsTimer;
+      const initialization = client.initialize();
+      diagnosticsTimer = setInterval(() => {
+        const page = client.pupPage;
+        if (!page || page.isClosed()) return;
+        clearInterval(diagnosticsTimer);
+        page.on('pageerror', error => logger.error('WhatsApp page error:', error.message));
+        page.on('console', message => {
+          if (message.type() === 'error') logger.warn('WhatsApp browser console:', message.text().slice(0, 500));
+        });
+        page.on('requestfailed', request => {
+          logger.warn('WhatsApp request failed:', safePageAddress({ url: () => request.url() }), request.failure()?.errorText || 'unknown');
+        });
+        page.on('response', response => {
+          if (response.status() < 400) return;
+          logger.warn('WhatsApp response error:', response.status(), safePageAddress({ url: () => response.url() }));
+        });
+      }, 100);
       active.startupTimer = setTimeout(async () => {
         if (active?.client !== client) return;
         active = null;
@@ -195,16 +222,28 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
         await client.destroy().catch(e => logger.warn('WhatsApp timeout shutdown:', e.message));
         await telegram.sendMessage(tgId, message).catch(e => logger.warn('Telegram timeout notice:', e.message));
       }, 180000);
-      client.initialize().catch(async e => {
+      initialization.catch(async e => {
+        clearInterval(diagnosticsTimer);
         if (active?.client !== client) return;
         clearTimeout(active.startupTimer);
         active = null;
-        logger.error('WhatsApp initialization:', e.message);
+        const page = client.pupPage;
+        let pageTitle = 'unavailable';
+        try {
+          if (page && !page.isClosed()) pageTitle = await page.title();
+        } catch (titleError) {
+          logger.warn('WhatsApp page title:', titleError.message);
+        }
+        const pageAddress = page && !page.isClosed() ? safePageAddress(page) : 'unavailable';
+        logger.error('WhatsApp initialization:', e.message, `page=${pageAddress}`, `title=${pageTitle}`);
         await client.destroy().catch(() => {});
-        await telegram.sendMessage(tgId, `تعذر تهيئة واتساب: ${e.message}`).catch(sendError => {
+        await telegram.sendMessage(tgId,
+          `تعذر تحميل WhatsApp Web قبل إصدار رمز الربط: ${e.message}\nالصفحة: ${pageTitle} (${pageAddress}). أرسل هذه الرسالة وسجلات الاستضافة للدعم.`
+        ).catch(sendError => {
           logger.warn('Telegram initialization notice:', sendError.message);
         });
       });
+      initialization.then(() => clearInterval(diagnosticsTimer), () => {});
       return { started: true };
     } catch (e) {
       active = null;
