@@ -61,6 +61,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
   const cipher = makeCipher(config.encryptionKey);
   let active = null;
   let starting = false;
+  let lastInitializationError = null;
 
   function createStore(telegramId) {
     const sessionName = `RemoteAuth-tg_${String(telegramId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -113,6 +114,7 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
     }
     starting = true;
     try {
+      lastInitializationError = null;
       await db.savePhone(tgId, phone);
       const clientId = `tg_${String(tgId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
       const userAgent = getBrowserUserAgent();
@@ -139,6 +141,11 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
       });
       active = { telegramId: String(tgId), client, ready: false, saved: false, startupTimer: null };
       const router = createCommandRouter({ db, config, client, telegramId: tgId, logger });
+      const startupErrors = [];
+      function recordStartupError(error) {
+        startupErrors.push(String(error).slice(0, 400));
+        if (startupErrors.length > 10) startupErrors.shift();
+      }
 
       client.on('code', code => {
         if (active?.client === client) {
@@ -202,16 +209,28 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
         const page = client.pupPage;
         if (!page || page.isClosed()) return;
         clearInterval(diagnosticsTimer);
-        page.on('pageerror', error => logger.error('WhatsApp page error:', error.message));
+        page.on('pageerror', error => {
+          recordStartupError(`page error: ${error.message}`);
+          logger.error('WhatsApp page error:', error.message);
+        });
         page.on('console', message => {
-          if (message.type() === 'error') logger.warn('WhatsApp browser console:', message.text().slice(0, 500));
+          if (message.type() === 'error') {
+            const text = message.text().slice(0, 400);
+            recordStartupError(`browser console: ${text}`);
+            logger.warn('WhatsApp browser console:', text);
+          }
         });
         page.on('requestfailed', request => {
-          logger.warn('WhatsApp request failed:', safePageAddress({ url: () => request.url() }), request.failure()?.errorText || 'unknown');
+          const failure = request.failure()?.errorText || 'unknown';
+          const detail = `request failed: ${safePageAddress({ url: () => request.url() })} (${failure})`;
+          recordStartupError(detail);
+          logger.warn('WhatsApp', detail);
         });
         page.on('response', response => {
           if (response.status() < 400) return;
-          logger.warn('WhatsApp response error:', response.status(), safePageAddress({ url: () => response.url() }));
+          const detail = `HTTP ${response.status()}: ${safePageAddress({ url: () => response.url() })}`;
+          recordStartupError(detail);
+          logger.warn('WhatsApp', detail);
         });
       }, 100);
       active.startupTimer = setTimeout(async () => {
@@ -235,11 +254,11 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
           logger.warn('WhatsApp page title:', titleError.message);
         }
         const pageAddress = page && !page.isClosed() ? safePageAddress(page) : 'unavailable';
-        logger.error('WhatsApp initialization:', e.message, `page=${pageAddress}`, `title=${pageTitle}`);
+        const detail = `تعذر تحميل WhatsApp Web قبل إصدار رمز الربط: ${e.message}\nالصفحة: ${pageTitle} (${pageAddress}).`;
+        lastInitializationError = [detail, ...startupErrors.slice(-5)].join('\n');
+        logger.error('WhatsApp initialization:', e.message, `page=${pageAddress}`, `title=${pageTitle}`, startupErrors.slice(-5).join(' | '));
         await client.destroy().catch(() => {});
-        await telegram.sendMessage(tgId,
-          `تعذر تحميل WhatsApp Web قبل إصدار رمز الربط: ${e.message}\nالصفحة: ${pageTitle} (${pageAddress}). أرسل هذه الرسالة وسجلات الاستضافة للدعم.`
-        ).catch(sendError => {
+        await telegram.sendMessage(tgId, `${lastInitializationError}\nأرسل هذا التشخيص للدعم.`).catch(sendError => {
           logger.warn('Telegram initialization notice:', sendError.message);
         });
       });
@@ -278,6 +297,10 @@ function createWhatsAppManager({ db, config, telegram, logger = console }) {
     return { active: true, ready: active.ready, saved: active.saved };
   }
 
-  return { connect, disconnect, status, shutdown };
+  function diagnostics(tgId) {
+    return { status: status(tgId), lastInitializationError };
+  }
+
+  return { connect, disconnect, status, diagnostics, shutdown };
 }
 module.exports = { createWhatsAppManager, makeBrowserUserAgent };

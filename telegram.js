@@ -1,4 +1,6 @@
 'use strict';
+const dns = require('node:dns').promises;
+const https = require('node:https');
 const TelegramBot = require('node-telegram-bot-api');
 
 function summarizeError(error, depth = 0) {
@@ -12,6 +14,23 @@ function summarizeError(error, depth = 0) {
   return [code + message, ...nested].join(' <- ');
 }
 
+async function probeHttps(hostname) {
+  try {
+    const addresses = await dns.lookup(hostname, { all: true });
+    const response = await new Promise((resolve, reject) => {
+      const request = https.get({ hostname, path: '/', timeout: 6000 }, res => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      request.on('timeout', () => request.destroy(Object.assign(new Error('connection timed out'), { code: 'ETIMEDOUT' })));
+      request.on('error', reject);
+    });
+    return `${hostname}: reachable (HTTP ${response}; ${addresses.map(address => address.address).join(', ')})`;
+  } catch (error) {
+    return `${hostname}: failed (${summarizeError(error)})`;
+  }
+}
+
 function createTelegram({ token, whatsapp, db, logger = console }) {
   const bot = new TelegramBot(token, { polling: true });
   const awaitingPhone = new Set();
@@ -19,7 +38,7 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     keyboard: [
       ['🔗 ربط واتساب', '📊 حالة الاتصال'],
       ['⛔ إنهاء الجلسة', '❓ المساعدة'],
-      ['↩️ إلغاء']
+      ['🩺 تشخيص', '↩️ إلغاء']
     ],
     resize_keyboard: true,
     is_persistent: true
@@ -34,6 +53,9 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     'يعمل حساب واتساب واحد فقط في اللحظة نفسها.',
     'بعد الربط، أوامر إدارة المجموعات تُرسل من واتساب نفسه.'
   ].join('\n');
+  let lastPrivateChatId = null;
+  let lastPollingNoticeAt = 0;
+  let lastPollingError = null;
 
   function sendMenu(chatId, text) {
     return bot.sendMessage(chatId, text, menuOptions);
@@ -67,19 +89,39 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     return sendMenu(msg.chat.id, 'تم إلغاء ربط واتساب.');
   }
 
+  async function sendDiagnostics(msg) {
+    const [telegramNetwork, whatsappNetwork] = await Promise.all([
+      probeHttps('api.telegram.org'),
+      probeHttps('web.whatsapp.com')
+    ]);
+    const diagnostics = whatsapp.diagnostics?.(msg.from.id);
+    const lines = [
+      'تشخيص الاتصال:',
+      `Telegram API: ${telegramNetwork}`,
+      `WhatsApp Web: ${whatsappNetwork}`,
+      `جلسة البوت: ${diagnostics?.status?.active ? 'نشطة' : diagnostics?.status?.busy ? 'مشغول بمستخدم آخر' : 'غير نشطة'}`
+    ];
+    if (lastPollingError) lines.push(`آخر خطأ Telegram polling: ${lastPollingError}`);
+    if (diagnostics?.lastInitializationError) lines.push(`آخر خطأ WhatsApp:\n${diagnostics.lastInitializationError}`);
+    return bot.sendMessage(msg.chat.id, lines.join('\n').slice(0, 3900), menuOptions);
+  }
+
   bot.onText(/^\/start(?:@\w+)?$/, msg => sendMenu(msg.chat.id, help));
   bot.onText(/^\/help(?:@\w+)?$/, msg => sendMenu(msg.chat.id, help));
   bot.onText(/^\/connect(?:@\w+)?$/, requestPhone);
   bot.onText(/^\/status(?:@\w+)?$/, sendStatus);
   bot.onText(/^\/disconnect(?:@\w+)?$/, disconnect);
+  bot.onText(/^\/diagnostics(?:@\w+)?$/, sendDiagnostics);
 
   bot.on('message', async msg => {
+    if (msg.chat.type === 'private') lastPrivateChatId = msg.chat.id;
     if (!msg.text || msg.text.startsWith('/')) return;
     const actions = {
       '🔗 ربط واتساب': requestPhone,
       '📊 حالة الاتصال': sendStatus,
       '⛔ إنهاء الجلسة': disconnect,
       '❓ المساعدة': message => sendMenu(message.chat.id, help),
+      '🩺 تشخيص': sendDiagnostics,
       '↩️ إلغاء': cancelConnection
     };
     if (actions[msg.text]) return actions[msg.text](msg);
@@ -99,7 +141,14 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     }
   });
 
-  bot.on('polling_error', e => logger.error('Telegram polling:', summarizeError(e)));
+  bot.on('polling_error', e => {
+    lastPollingError = summarizeError(e);
+    logger.error('Telegram polling:', lastPollingError);
+    if (!lastPrivateChatId || Date.now() - lastPollingNoticeAt < 60000) return;
+    lastPollingNoticeAt = Date.now();
+    bot.sendMessage(lastPrivateChatId, `تعطل اتصال Telegram polling:\n${lastPollingError.slice(0, 2500)}`)
+      .catch(sendError => logger.warn('Telegram polling diagnostic notice:', summarizeError(sendError)));
+  });
   return bot;
 }
-module.exports = { createTelegram, summarizeError };
+module.exports = { createTelegram, summarizeError, probeHttps };
