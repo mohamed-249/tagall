@@ -7,7 +7,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check telegram.js && node --check whatsapp.js && node --check database.js && node --check router.js",
+    "check": "node --check server.js && node --check telegram.js && node --check whatsapp.js && node --check video-downloader.js && node --check countries.js && node --check database.js && node --check router.js",
     "test": "node --test"
   },
   "dependencies": {

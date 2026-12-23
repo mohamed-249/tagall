@@ -3,6 +3,7 @@ const dns = require('node:dns').promises;
 const https = require('node:https');
 const TelegramBot = require('node-telegram-bot-api');
 const { COUNTRIES, COUNTRY_CODES, makeInternationalNumber } = require('./countries');
+const { downloadVideo } = require('./video-downloader');
 
 const COUNTRY_PAGE_SIZE = 20;
 
@@ -38,9 +39,11 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
   const bot = new TelegramBot(token, { polling: true });
   const awaitingCountry = new Set();
   const awaitingNumber = new Map();
+  const awaitingVideoUrl = new Set();
   const menu = {
     keyboard: [
       ['🔗 ربط واتساب', '📊 حالة الاتصال'],
+      ['🎬 تنزيل فيديو'],
       ['⛔ إنهاء الجلسة', '❓ المساعدة'],
       ['🩺 تشخيص', '↩️ إلغاء']
     ],
@@ -55,7 +58,8 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     'استخدم الأزرار لإدارة اتصال واتساب.',
     '',
     'يعمل حساب واتساب واحد فقط في اللحظة نفسها.',
-    'بعد الربط، أوامر إدارة المجموعات تُرسل من واتساب نفسه.'
+    'بعد الربط، أوامر إدارة المجموعات تُرسل من واتساب نفسه.',
+    'يمكن تنزيل روابط HTTPS المباشرة والمصرح بها لملفات الفيديو بحجم أقصى 20 MB.'
   ].join('\n');
   let lastPrivateChatId = null;
   let lastPollingNoticeAt = 0;
@@ -70,9 +74,40 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     const userId = String(msg.from.id);
     awaitingCountry.add(userId);
     awaitingNumber.delete(userId);
+    awaitingVideoUrl.delete(userId);
     return bot.sendMessage(msg.chat.id, 'اختر الدولة من الأزرار أو أرسل اختصارها المكوّن من حرفين (مثال: SD).', {
       reply_markup: countryKeyboard(0)
     });
+  }
+
+  function requestVideoUrl(msg) {
+    if (msg.chat.type !== 'private') return bot.sendMessage(msg.chat.id, 'استخدم تنزيل الفيديو في محادثة خاصة.');
+    const userId = String(msg.from.id);
+    awaitingCountry.delete(userId);
+    awaitingNumber.delete(userId);
+    awaitingVideoUrl.add(userId);
+    return bot.sendMessage(msg.chat.id,
+      'أرسل رابط HTTPS مباشر لفيديو تملك حق تنزيله (MP4/WebM وغيرها، حتى 20 MB). لا تدعم روابط صفحات المنصات أو الفيديوهات المحمية.');
+  }
+
+  async function handleVideoUrl(msg, userId) {
+    awaitingVideoUrl.delete(userId);
+    await bot.sendMessage(msg.chat.id, 'جارٍ التحقق من الرابط وتنزيل الفيديو...');
+    let video;
+    try {
+      video = await downloadVideo(msg.text);
+      await bot.sendDocument(msg.chat.id, video.filePath, {
+        caption: 'تم تنزيل الفيديو من الرابط المباشر.'
+      }, {
+        filename: video.fileName,
+        contentType: video.contentType
+      });
+    } catch (error) {
+      awaitingVideoUrl.add(userId);
+      return bot.sendMessage(msg.chat.id, `تعذر تنزيل الفيديو: ${error.message}\nأرسل رابطًا آخر أو اختر إلغاء.`);
+    } finally {
+      if (video) await video.cleanup().catch(error => logger.error('Video cleanup:', error.message));
+    }
   }
 
   function countryKeyboard(page) {
@@ -126,7 +161,8 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     const userId = String(msg.from.id);
     awaitingCountry.delete(userId);
     awaitingNumber.delete(userId);
-    return sendMenu(msg.chat.id, 'تم إلغاء ربط واتساب.');
+    awaitingVideoUrl.delete(userId);
+    return sendMenu(msg.chat.id, 'تم إلغاء العملية.');
   }
 
   async function sendDiagnostics(msg) {
@@ -152,6 +188,7 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
   bot.onText(/^\/status(?:@\w+)?$/, sendStatus);
   bot.onText(/^\/disconnect(?:@\w+)?$/, disconnect);
   bot.onText(/^\/diagnostics(?:@\w+)?$/, sendDiagnostics);
+  bot.onText(/^\/download(?:@\w+)?$/, requestVideoUrl);
 
   bot.on('callback_query', async query => {
     const countryPageMatch = /^country_page:(\d+)$/.exec(query.data || '');
@@ -176,6 +213,7 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     const actions = {
       '🔗 ربط واتساب': requestPhone,
       '📊 حالة الاتصال': sendStatus,
+      '🎬 تنزيل فيديو': requestVideoUrl,
       '⛔ إنهاء الجلسة': disconnect,
       '❓ المساعدة': message => sendMenu(message.chat.id, help),
       '🩺 تشخيص': sendDiagnostics,
@@ -183,6 +221,7 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     };
     if (actions[msg.text]) return actions[msg.text](msg);
     const id = String(msg.from.id);
+    if (awaitingVideoUrl.has(id)) return handleVideoUrl(msg, id);
     if (awaitingCountry.has(id)) return chooseCountry(msg, msg.text);
     const countryCode = awaitingNumber.get(id);
     if (!countryCode) return;
