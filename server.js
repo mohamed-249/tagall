@@ -1,9 +1,12 @@
 'use strict';
+const dns = require('node:dns');
 const express = require('express');
 const { readConfig } = require('./config');
 const { createDatabase } = require('./database');
 const { createWhatsAppManager } = require('./whatsapp');
 const { createTelegram } = require('./telegram');
+
+dns.setDefaultResultOrder('ipv4first');
 
 async function main() {
   const config = readConfig();
