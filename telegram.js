@@ -2,6 +2,9 @@
 const dns = require('node:dns').promises;
 const https = require('node:https');
 const TelegramBot = require('node-telegram-bot-api');
+const { COUNTRIES, COUNTRY_CODES, makeInternationalNumber } = require('./countries');
+
+const COUNTRY_PAGE_SIZE = 20;
 
 function summarizeError(error, depth = 0) {
   if (!error || depth > 3) return '';
@@ -33,7 +36,8 @@ async function probeHttps(hostname) {
 
 function createTelegram({ token, whatsapp, db, logger = console }) {
   const bot = new TelegramBot(token, { polling: true });
-  const awaitingPhone = new Set();
+  const awaitingCountry = new Set();
+  const awaitingNumber = new Map();
   const menu = {
     keyboard: [
       ['🔗 ربط واتساب', '📊 حالة الاتصال'],
@@ -63,8 +67,42 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
 
   function requestPhone(msg) {
     if (msg.chat.type !== 'private') return bot.sendMessage(msg.chat.id, 'استخدم البوت في محادثة خاصة.');
-    awaitingPhone.add(String(msg.from.id));
-    return bot.sendMessage(msg.chat.id, 'أرسل رقم واتساب بصيغة دولية، أرقام فقط بدون +. مثال: 201001234567');
+    const userId = String(msg.from.id);
+    awaitingCountry.add(userId);
+    awaitingNumber.delete(userId);
+    return bot.sendMessage(msg.chat.id, 'اختر الدولة من الأزرار أو أرسل اختصارها المكوّن من حرفين (مثال: SD).', {
+      reply_markup: countryKeyboard(0)
+    });
+  }
+
+  function countryKeyboard(page) {
+    const pageCount = Math.ceil(COUNTRY_CODES.length / COUNTRY_PAGE_SIZE);
+    const currentPage = Math.max(0, Math.min(page, pageCount - 1));
+    const entries = COUNTRY_CODES.slice(currentPage * COUNTRY_PAGE_SIZE, (currentPage + 1) * COUNTRY_PAGE_SIZE);
+    const rows = [];
+    for (let index = 0; index < entries.length; index += 4) {
+      rows.push(entries.slice(index, index + 4).map(code => ({
+        text: `${code} (+${COUNTRIES.get(code).callingCode})`,
+        callback_data: `country:${code}`
+      })));
+    }
+    const navigation = [];
+    if (currentPage > 0) navigation.push({ text: '◀️ السابق', callback_data: `country_page:${currentPage - 1}` });
+    navigation.push({ text: `${currentPage + 1}/${pageCount}`, callback_data: 'country_page:current' });
+    if (currentPage < pageCount - 1) navigation.push({ text: 'التالي ▶️', callback_data: `country_page:${currentPage + 1}` });
+    rows.push(navigation);
+    return { inline_keyboard: rows };
+  }
+
+  function chooseCountry(msg, countryCode) {
+    const userId = String(msg.from.id);
+    const code = String(countryCode || '').trim().toUpperCase();
+    const country = COUNTRIES.get(code);
+    if (!country) return bot.sendMessage(msg.chat.id, 'اختصار الدولة غير معروف. اختر دولة من الأزرار أو أرسل اختصارًا مثل SD.');
+    awaitingCountry.delete(userId);
+    awaitingNumber.set(userId, code);
+    return bot.sendMessage(msg.chat.id,
+      `تم اختيار ${code} (+${country.callingCode}). أرسل رقمك المحلي بدون رمز الدولة؛ سنضيفه تلقائيًا.`);
   }
 
   function sendStatus(msg) {
@@ -85,7 +123,9 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
   }
 
   function cancelConnection(msg) {
-    awaitingPhone.delete(String(msg.from.id));
+    const userId = String(msg.from.id);
+    awaitingCountry.delete(userId);
+    awaitingNumber.delete(userId);
     return sendMenu(msg.chat.id, 'تم إلغاء ربط واتساب.');
   }
 
@@ -113,6 +153,23 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
   bot.onText(/^\/disconnect(?:@\w+)?$/, disconnect);
   bot.onText(/^\/diagnostics(?:@\w+)?$/, sendDiagnostics);
 
+  bot.on('callback_query', async query => {
+    const countryPageMatch = /^country_page:(\d+)$/.exec(query.data || '');
+    const countryMatch = /^country:([A-Z]{2})$/.exec(query.data || '');
+    if (!countryPageMatch && !countryMatch) return bot.answerCallbackQuery(query.id);
+    const msg = query.message;
+    if (!msg || msg.chat.type !== 'private' || !awaitingCountry.has(String(query.from.id))) {
+      return bot.answerCallbackQuery(query.id, { text: 'انتهت صلاحية اختيار الدولة؛ ابدأ الربط من جديد.' });
+    }
+    if (countryPageMatch) {
+      const page = Number(countryPageMatch[1]);
+      await bot.answerCallbackQuery(query.id);
+      return bot.editMessageReplyMarkup(countryKeyboard(page), { chat_id: msg.chat.id, message_id: msg.message_id });
+    }
+    await bot.answerCallbackQuery(query.id);
+    return chooseCountry({ chat: msg.chat, from: query.from }, countryMatch[1]);
+  });
+
   bot.on('message', async msg => {
     if (msg.chat.type === 'private') lastPrivateChatId = msg.chat.id;
     if (!msg.text || msg.text.startsWith('/')) return;
@@ -126,12 +183,14 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     };
     if (actions[msg.text]) return actions[msg.text](msg);
     const id = String(msg.from.id);
-    if (!awaitingPhone.has(id)) return;
-    const phone = msg.text.replace(/\D/g, '');
-    if (phone.length < 8 || phone.length > 15) {
-      return bot.sendMessage(msg.chat.id, 'الرقم غير صحيح. أرسله بصيغة دولية من 8 إلى 15 رقمًا.');
+    if (awaitingCountry.has(id)) return chooseCountry(msg, msg.text);
+    const countryCode = awaitingNumber.get(id);
+    if (!countryCode) return;
+    const phone = makeInternationalNumber(countryCode, msg.text);
+    if (!phone) {
+      return bot.sendMessage(msg.chat.id, 'الرقم غير صحيح. أرسله كرقم محلي بدون رمز الدولة، من دون أحرف.');
     }
-    awaitingPhone.delete(id);
+    awaitingNumber.delete(id);
     await bot.sendMessage(msg.chat.id, 'بدأت عملية الربط. عند جاهزية واتساب سيصل رمز الربط هنا.');
     try {
       const result = await whatsapp.connect(id, phone);
