@@ -1,6 +1,17 @@
 'use strict';
 const TelegramBot = require('node-telegram-bot-api');
 
+function summarizeError(error, depth = 0) {
+  if (!error || depth > 3) return '';
+  const code = error.code ? `${error.code}: ` : '';
+  const message = String(error.message || error).replace(/\/bot\d+:[A-Za-z0-9_-]+/g, '/bot[REDACTED]');
+  const nested = [
+    ...(Array.isArray(error.errors) ? error.errors.slice(0, 5) : []),
+    ...(error.cause ? [error.cause] : [])
+  ].map(item => summarizeError(item, depth + 1)).filter(Boolean);
+  return [code + message, ...nested].join(' <- ');
+}
+
 function createTelegram({ token, whatsapp, db, logger = console }) {
   const bot = new TelegramBot(token, { polling: true });
   const awaitingPhone = new Set();
@@ -88,7 +99,7 @@ function createTelegram({ token, whatsapp, db, logger = console }) {
     }
   });
 
-  bot.on('polling_error', e => logger.error('Telegram polling:', e.message));
+  bot.on('polling_error', e => logger.error('Telegram polling:', summarizeError(e)));
   return bot;
 }
-module.exports = { createTelegram };
+module.exports = { createTelegram, summarizeError };
